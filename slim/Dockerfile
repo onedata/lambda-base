@@ -25,8 +25,9 @@ RUN addgroup --system app \
     && mkdir -p /home/app \
     && chown -R app:app /home/app
 
-# Build-time logic (uv flags, venv path, system-packages, privilege drop) is
-# encapsulated in this script so per-lambda Dockerfiles never see it.
+# Build-time logic (uv flags, system-packages, privilege drop) is encapsulated in
+# this script so per-lambda Dockerfiles never see it. The venv path it populates is
+# the ENV set below.
 COPY build-lambda /usr/local/bin/build-lambda
 RUN chmod +x /usr/local/bin/build-lambda
 

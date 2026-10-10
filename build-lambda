@@ -30,9 +30,11 @@ What it does (build mode, must run as root):
 3. HARD-require that the SDK (onedata-lambda-sdk) is a declared dependency; fail if not
    (the runtime contract lives in the SDK, so every built image must ship it).
 4. Install declared system packages from `[tool.onedata.lambda] system-packages` via apt.
-5. `uv sync --frozen --no-dev --no-editable [--package <name>]`, dropped to the
+5. `uv sync --locked --no-dev --no-editable [--package <name>]`, dropped to the
    unprivileged `app` user via gosu so the resulting venv is owned by `app`. Every local
    (workspace) package is passed to `--refresh-package` -- see `uv_sync` for why.
+6. HARD-verify that the bootstrap can load the handler from the venv just populated --
+   see `verify_handler_loads` for what step 2 can't see.
 
 Privilege model (gosu): apt needs root and the venv must end up app-owned. The canonical
 template elevates with `USER root` for the build step; build-lambda apts as root, then
@@ -57,9 +59,25 @@ from pathlib import Path
 from typing import NoReturn
 
 
+# Where the template's Dockerfile mounts the build context.
+BUILD_CONTEXT = Path("/build")
+
 APP_USER = "app"
 APP_HOME = Path("/home/app")
 UV_CACHE_DIR = Path(os.environ.get("UV_CACHE_DIR") or APP_HOME / ".cache" / "uv")
+VENV_DIR = Path(os.environ.get("UV_PROJECT_ENVIRONMENT") or APP_HOME / ".venv")
+
+# What `verify_handler_loads` runs under the venv's interpreter. A handler module that
+# calls `sys.exit()` while it is imported would end the check with its own status, a
+# passing 0 included, so that exit is caught and turned into a failure.
+LOAD_HANDLER = """
+import sys
+import index
+try:
+    index.load_handler()
+except SystemExit as exit:
+    sys.exit(f"the handler's module exits while it is imported (status {exit.code})")
+"""
 ENTRY_POINT_GROUP = "onedata.lambda"
 SDK_DIST = "onedata-lambda-sdk"
 
@@ -105,14 +123,22 @@ def main() -> None:
     require_root()
     install_system_packages(pyproject)
     uv_sync(root, package)
+    verify_handler_loads()
     info("done")
 
 
 def build_root() -> Path:
     """The build context root: /build inside the image, else the current directory."""
-    bind = Path("/build")
-    if (bind / "pyproject.toml").is_file():
-        return bind
+    if (BUILD_CONTEXT / "pyproject.toml").is_file():
+        return BUILD_CONTEXT
+
+    if BUILD_CONTEXT.is_dir():
+        # A mounted context without the file. Said here, in the terms of the one who
+        # runs the build: the fallback below would name a path inside the image.
+        die(
+            "no pyproject.toml in the build context: give `docker build` the directory "
+            "that holds the lambda's pyproject.toml and uv.lock"
+        )
 
     return Path.cwd()
 
@@ -220,9 +246,10 @@ def install_system_packages(pyproject: dict) -> None:
 
 def uv_sync(root: Path, package: str | None) -> None:
     # The three flags that define what lands in the runtime image:
-    #   --frozen       install exactly what uv.lock pins, without re-resolving or rewriting
-    #                  it -- the image then matches what was locked, tested and reviewed
-    #                  (and the bind-mounted context is read-only anyway).
+    #   --locked       install exactly what uv.lock pins, and stop when the lock is behind
+    #                  pyproject.toml instead of installing the old set -- the image then
+    #                  matches what was locked, tested and reviewed. The lock is never
+    #                  rewritten here (the bind-mounted context is read-only anyway).
     #   --no-dev       omit the `dev` dependency group; pytest/ruff/mypy belong in the
     #                  developer's workspace venv, not in a production lambda image.
     #   --no-editable  install local packages as built wheels copied into site-packages.
@@ -230,7 +257,7 @@ def uv_sync(root: Path, package: str | None) -> None:
     #                  default, which only writes a .pth pointing back at the source --
     #                  here that source is /build, a bind mount that ceases to exist when
     #                  the RUN ends, so the lambda would be unimportable in the image.
-    cmd = ["uv", "sync", "--frozen", "--no-dev", "--no-editable"]
+    cmd = ["uv", "sync", "--locked", "--no-dev", "--no-editable"]
 
     # Restrict the sync to this member's dependency subtree, so a lambda image carries only
     # its own dependencies rather than every sibling's in the workspace.
@@ -256,6 +283,30 @@ def uv_sync(root: Path, package: str | None) -> None:
     cmd = ["gosu", APP_USER, "env", f"HOME={APP_HOME}", *cmd]
     info(f"running: {' '.join(cmd)} (cwd={root})")
     run(cmd, cwd=root)
+
+
+def verify_handler_loads() -> None:
+    """Load the handler as the image will on its first request: with the bootstrap's own
+    loader, under the interpreter of the venv just populated.
+
+    `validate_entry_point` sees only what pyproject.toml declares. The entry point exists
+    in the image once uv has installed the project, and uv skips a project that has no
+    [build-system] table (or sets `tool.uv.package = false`) without a warning; a target
+    that doesn't import shows only when it is loaded. Either way the image would build,
+    and then answer every request with an exception.
+    """
+    cmd = ["gosu", APP_USER, "env", f"HOME={APP_HOME}", str(VENV_DIR / "bin" / "python")]
+    cmd += ["-c", LOAD_HANDLER]
+    info("verifying that the bootstrap can load the handler")
+    try:
+        subprocess.run(cmd, cwd=APP_HOME, check=True)
+    except subprocess.CalledProcessError:
+        die(
+            "the image would not be able to load its handler (see the error above). If "
+            "no entry point is registered, uv did not install the lambda package: it "
+            "needs a [build-system] table in pyproject.toml, and no "
+            "`tool.uv.package = false`."
+        )
 
 
 def local_package_names(root: Path) -> list[str]:
