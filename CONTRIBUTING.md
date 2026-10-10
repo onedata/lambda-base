@@ -1,6 +1,4 @@
-<!-- vale Google.Headings = NO -->
 # Contributing to lambda-base
-<!-- vale Google.Headings = YES -->
 
 How to change the base image. To build a lambda on it, start from the
 [README](README.md).
