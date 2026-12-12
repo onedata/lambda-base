@@ -112,7 +112,7 @@ def _resolve_package_dir(root: Path, package: str | None) -> Path:
     patterns = _workspace_member_patterns(root)
     if not patterns:
         _die(
-            f"--package {package!r} given but root pyproject declares no "
+            f"LAMBDA_PACKAGE {package!r} given, but the root pyproject.toml declares no "
             f"[tool.uv.workspace] members"
         )
 
