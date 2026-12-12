@@ -1,20 +1,7 @@
-"""Thin OpenFaaS bootstrap for Onedata Automation lambdas.
+"""The OpenFaaS bootstrap of Onedata automation lambdas, shipped in the base image.
 
-This file ships *inside the base image* and is deliberately minimal and frozen: the
-lambda runtime contract lives in the SDK (`onedata-lambda-sdk`), not here. The base
-only:
-1. reads the raw request from stdin,
-2. loads the single `onedata.lambda` entry point declared by the lambda package,
-3. hands off to the SDK's `run(handler, raw)`.
-
-The SDK is required; its presence is enforced at image build time by `build-lambda`. Any
-failure here -- including, defensively, a broken SDK import -- is wrapped into a clean
-top-level `{"exception": ...}` envelope rather than an opaque watchdog error,
-consistent with Oneprovider's lambda error model.
-
-The watchdog returns the process's stdout, with stderr combined into it, as the
-response. So the process's output is taken over before anything of the lambda is loaded
-(see `_take_over_output`), and the response is the only thing written to the real stdout.
+It reads a request from stdin, loads the lambda's one `onedata.lambda` entry point,
+hands both to the SDK's `run()`, and writes the response to stdout.
 """
 
 __author__ = "Bartosz Walkowicz"

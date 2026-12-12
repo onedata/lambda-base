@@ -1,48 +1,9 @@
 #!/usr/bin/env python3
-"""
-build-lambda -- canonical build-time step for Onedata Automation lambdas (lambda-base v3).
+"""The build step of a lambda's image: installs the lambda into the base image's venv.
 
-Invoked from a lambda's Dockerfile inside the build environment that lambda-base provides.
-It encapsulates ALL build-time logic so per-lambda Dockerfiles never see uv flags, venv
-paths, or the privilege transition.
-
-Canonical Dockerfile contract (what build-lambda expects):
-```
-# syntax=docker/dockerfile:1.7
-FROM onedata/lambda-base-slim:v3
-ARG LAMBDA_PACKAGE=
-USER root
-RUN --mount=type=cache,target=/home/app/.cache/uv \\
-    --mount=type=bind,source=.,target=/build \\
-    build-lambda "$LAMBDA_PACKAGE"
-USER app
-```
-- The build context (repo root) is bind-mounted read-only at /build.
-- The uv cache is bind-mounted at /home/app/.cache/uv.
-- UV_PROJECT_ENVIRONMENT (set by the base) points at the venv to populate.
-- $LAMBDA_PACKAGE (optional, may be empty) is the uv workspace member to build;
-  empty/absent => single-lambda repo (the build-context root IS the package).
-
-What it does (build mode, must run as root):
-1. Resolve the target lambda package's pyproject.toml (root, or the workspace member
-   whose [project].name matches the given package).
-2. HARD-validate that the package declares exactly one `onedata.lambda` entry point.
-3. HARD-require that the SDK (onedata-lambda-sdk) is a declared dependency; fail if not
-   (the runtime contract lives in the SDK, so every built image must ship it).
-4. Install declared system packages from `[tool.onedata.lambda] system-packages` via apt.
-5. `uv sync --locked --no-dev --no-editable [--package <name>]`, dropped to the
-   unprivileged `app` user via gosu so the resulting venv is owned by `app`. Every local
-   (workspace) package is passed to `--refresh-package` -- see `uv_sync` for why.
-6. HARD-verify that the bootstrap can load the handler from the venv just populated --
-   see `verify_handler_loads` for what step 2 can't see.
-
-Privilege model (gosu): apt needs root and the venv must end up app-owned. The canonical
-template elevates with `USER root` for the build step; build-lambda apts as root, then
-`gosu app` for `uv sync`, and the template restores `USER app` for the runtime container.
-
-Dev-time mode:
-  build-lambda --fix [PACKAGE]   add the missing SDK dependency via `uv add` (writable
-                                 checkout; does NOT require root and does not build).
+A lambda's Dockerfile runs it as root, with the build context mounted at /build, as
+`templates/Dockerfile` shows. `--fix` instead adds the missing SDK dependency in a
+checkout.
 """
 
 __author__ = "Bartosz Walkowicz"
