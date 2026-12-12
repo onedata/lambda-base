@@ -42,10 +42,10 @@ publish-slim-public: ## push the slim public image
 
 # Lint/format the repo's own Python (index.py + the build-lambda script) with ruff via
 # uvx, the same toolchain as onedata-lambda-sdk. Config lives in ruff.toml.
-format: ## ruff format + autofix
+format: ## ruff: apply the fixes, then format
 	$(call print_target)
+	uvx ruff check --fix --exit-zero .
 	uvx ruff format .
-	uvx ruff check --fix .
 
 format-check: ## ruff format --check
 	$(call print_target)
