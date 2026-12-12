@@ -3,6 +3,10 @@ SLIM_IMG_TAG=v3
 SLIM_IMG_DEV=docker.onedata.org/lambda-base-slim:$(SLIM_IMG_TAG)
 SLIM_IMG_PUBLIC=onedata/lambda-base-slim:$(SLIM_IMG_TAG)
 
+# The one platform the image is published for. Passed to every build, so that a build on
+# a machine of another architecture can't replace the tag with an image for its own.
+SLIM_IMG_PLATFORM=linux/amd64
+
 .DEFAULT_GOAL := help
 .PHONY: help build-slim-dev publish-slim-dev build-slim-public publish-slim-public \
         format format-check static-analysis type-check lint
@@ -23,13 +27,13 @@ help:
 ##@ image
 
 build-slim-dev: ## build the slim dev image
-	docker build . -f slim/Dockerfile -t ${SLIM_IMG_DEV}
+	docker build . -f slim/Dockerfile --platform ${SLIM_IMG_PLATFORM} -t ${SLIM_IMG_DEV}
 
 publish-slim-dev: ## push the slim dev image
 	docker push ${SLIM_IMG_DEV}
 
 build-slim-public: ## build the slim public image
-	docker build . -f slim/Dockerfile -t ${SLIM_IMG_PUBLIC}
+	docker build . -f slim/Dockerfile --platform ${SLIM_IMG_PLATFORM} -t ${SLIM_IMG_PUBLIC}
 
 publish-slim-public: ## push the slim public image
 	docker push ${SLIM_IMG_PUBLIC}
@@ -38,10 +42,10 @@ publish-slim-public: ## push the slim public image
 
 # Lint/format the repo's own Python (index.py + the build-lambda script) with ruff via
 # uvx, the same toolchain as onedata-lambda-sdk. Config lives in ruff.toml.
-format: ## ruff format + autofix
+format: ## ruff: apply the fixes, then format
 	$(call print_target)
+	uvx ruff check --fix --exit-zero .
 	uvx ruff format .
-	uvx ruff check --fix .
 
 format-check: ## ruff format --check
 	$(call print_target)

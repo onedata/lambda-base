@@ -1,46 +1,9 @@
 #!/usr/bin/env python3
-"""
-build-lambda -- canonical build-time step for Onedata Automation lambdas (lambda-base v3).
+"""The build step of a lambda's image: installs the lambda into the base image's venv.
 
-Invoked from a lambda's Dockerfile inside the build environment that lambda-base provides.
-It encapsulates ALL build-time logic so per-lambda Dockerfiles never see uv flags, venv
-paths, or the privilege transition.
-
-Canonical Dockerfile contract (what build-lambda expects):
-```
-# syntax=docker/dockerfile:1.7
-FROM onedata/lambda-base-slim:v3
-ARG LAMBDA_PACKAGE=
-USER root
-RUN --mount=type=cache,target=/home/app/.cache/uv \\
-    --mount=type=bind,source=.,target=/build \\
-    build-lambda "$LAMBDA_PACKAGE"
-USER app
-```
-- The build context (repo root) is bind-mounted read-only at /build.
-- The uv cache is bind-mounted at /home/app/.cache/uv.
-- UV_PROJECT_ENVIRONMENT (set by the base) points at the venv to populate.
-- $LAMBDA_PACKAGE (optional, may be empty) is the uv workspace member to build;
-  empty/absent => single-lambda repo (the build-context root IS the package).
-
-What it does (build mode, must run as root):
-1. Resolve the target lambda package's pyproject.toml (root, or the workspace member
-   whose [project].name matches the given package).
-2. HARD-validate that the package declares exactly one `onedata.lambda` entry point.
-3. HARD-require that the SDK (onedata-lambda-sdk) is a declared dependency; fail if not
-   (the runtime contract lives in the SDK, so every built image must ship it).
-4. Install declared system packages from `[tool.onedata.lambda] system-packages` via apt.
-5. `uv sync --frozen --no-dev --no-editable [--package <name>]`, dropped to the
-   unprivileged `app` user via gosu so the resulting venv is owned by `app`. Every local
-   (workspace) package is passed to `--refresh-package` -- see `uv_sync` for why.
-
-Privilege model (gosu): apt needs root and the venv must end up app-owned. The canonical
-template elevates with `USER root` for the build step; build-lambda apts as root, then
-`gosu app` for `uv sync`, and the template restores `USER app` for the runtime container.
-
-Dev-time mode:
-  build-lambda --fix [PACKAGE]   add the missing SDK dependency via `uv add` (writable
-                                 checkout; does NOT require root and does not build).
+A lambda's Dockerfile runs it as root, with the build context mounted at /build, as
+`templates/Dockerfile` shows. `--fix` instead adds the missing SDK dependency in a
+checkout.
 """
 
 __author__ = "Bartosz Walkowicz"
@@ -57,11 +20,27 @@ from pathlib import Path
 from typing import NoReturn
 
 
-APP_USER = "app"
-APP_HOME = Path("/home/app")
-UV_CACHE_DIR = Path(os.environ.get("UV_CACHE_DIR") or APP_HOME / ".cache" / "uv")
-ENTRY_POINT_GROUP = "onedata.lambda"
-SDK_DIST = "onedata-lambda-sdk"
+# Where the template's Dockerfile mounts the build context.
+_BUILD_CONTEXT = Path("/build")
+
+_APP_USER = "app"
+_APP_HOME = Path("/home/app")
+_UV_CACHE_DIR = Path(os.environ.get("UV_CACHE_DIR") or _APP_HOME / ".cache" / "uv")
+_VENV_DIR = Path(os.environ.get("UV_PROJECT_ENVIRONMENT") or _APP_HOME / ".venv")
+
+# What `_verify_handler_loads` runs under the venv's interpreter. A handler module that
+# calls `sys.exit()` while it is imported would end the check with its own status, a
+# passing 0 included, so that exit is caught and turned into a failure.
+_LOAD_HANDLER = """
+import sys
+import index
+try:
+    index.load_handler()
+except SystemExit as exit:
+    sys.exit(f"the handler's module exits while it is imported (status {exit.code})")
+"""
+_ENTRY_POINT_GROUP = "onedata.lambda"
+_SDK_DIST = "onedata-lambda-sdk"
 
 
 def main() -> None:
@@ -80,149 +59,158 @@ def main() -> None:
     args = parser.parse_args()
     package = args.package or None
 
-    root = build_root()
-    package_dir = resolve_package_dir(root, package)
-    pyproject = load_pyproject(package_dir / "pyproject.toml")
+    root = _build_root()
+    package_dir = _resolve_package_dir(root, package)
+    pyproject = _load_pyproject(package_dir / "pyproject.toml")
 
-    validate_entry_point(pyproject)
+    _validate_entry_point(pyproject)
 
-    sdk_present = has_sdk(pyproject)
+    sdk_present = _has_sdk(pyproject)
 
     if args.fix:
         if sdk_present:
-            info(f"{SDK_DIST} already declared; nothing to fix")
+            _info(f"{_SDK_DIST} already declared; nothing to fix")
         else:
-            fix_sdk(package_dir)
+            _fix_sdk(package_dir)
         return
 
     if not sdk_present:
-        die(
-            f"{SDK_DIST} is required but is not a declared dependency. Add it with "
+        _die(
+            f"{_SDK_DIST} is required but is not a declared dependency. Add it with "
             f"`build-lambda --fix`, or declare it in pyproject.toml "
-            f'(dependencies = ["{SDK_DIST}>=1.0"]).'
+            f'(dependencies = ["{_SDK_DIST}>=1.0"]).'
         )
 
-    require_root()
-    install_system_packages(pyproject)
-    uv_sync(root, package)
-    info("done")
+    _require_root()
+    _install_system_packages(pyproject)
+    _uv_sync(root, package)
+    _verify_handler_loads()
+    _info("done")
 
 
-def build_root() -> Path:
+def _build_root() -> Path:
     """The build context root: /build inside the image, else the current directory."""
-    bind = Path("/build")
-    if (bind / "pyproject.toml").is_file():
-        return bind
+    if (_BUILD_CONTEXT / "pyproject.toml").is_file():
+        return _BUILD_CONTEXT
+
+    if _BUILD_CONTEXT.is_dir():
+        # A mounted context without the file. Said here, in the terms of the one who
+        # runs the build: the fallback below would name a path inside the image.
+        _die(
+            "no pyproject.toml in the build context: give `docker build` the directory "
+            "that holds the lambda's pyproject.toml and uv.lock"
+        )
 
     return Path.cwd()
 
 
-def resolve_package_dir(root: Path, package: str | None) -> Path:
+def _resolve_package_dir(root: Path, package: str | None) -> Path:
     """Directory of the target lambda package (root for single-lambda, else the member)."""
     if not package:
         return root
 
-    patterns = workspace_member_patterns(root)
+    patterns = _workspace_member_patterns(root)
     if not patterns:
-        die(
-            f"--package {package!r} given but root pyproject declares no "
+        _die(
+            f"LAMBDA_PACKAGE {package!r} given, but the root pyproject.toml declares no "
             f"[tool.uv.workspace] members"
         )
 
-    for name, member_dir in iter_workspace_members(root):
+    for name, member_dir in _iter_workspace_members(root):
         if name == package:
             return member_dir
 
-    die(f"workspace member {package!r} not found among members {patterns}")
+    _die(f"workspace member {package!r} not found among members {patterns}")
 
 
-def iter_workspace_members(root: Path) -> Iterator[tuple[str, Path]]:
+def _iter_workspace_members(root: Path) -> Iterator[tuple[str, Path]]:
     """(project name, directory) of every workspace member that declares a [project] name."""
-    for pattern in workspace_member_patterns(root):
+    for pattern in _workspace_member_patterns(root):
         for member_dir in sorted(root.glob(pattern)):
             member_pp = member_dir / "pyproject.toml"
             if not member_pp.is_file():
                 continue
-            name = load_pyproject(member_pp).get("project", {}).get("name")
+            name = _load_pyproject(member_pp).get("project", {}).get("name")
             if name:
                 yield name, member_dir
 
 
-def workspace_member_patterns(root: Path) -> list[str]:
+def _workspace_member_patterns(root: Path) -> list[str]:
     """The [tool.uv.workspace] member globs declared by the root pyproject (may be empty)."""
-    root_pp = load_pyproject(root / "pyproject.toml")
+    root_pp = _load_pyproject(root / "pyproject.toml")
     members = root_pp.get("tool", {}).get("uv", {}).get("workspace", {}).get("members", [])
     return list(members)
 
 
-def load_pyproject(path: Path) -> dict:
+def _load_pyproject(path: Path) -> dict:
     try:
         with open(path, "rb") as f:
             return tomllib.load(f)
     except FileNotFoundError:
-        die(f"no pyproject.toml at {path}")
+        _die(f"no pyproject.toml at {path}")
     except tomllib.TOMLDecodeError as e:
-        die(f"invalid pyproject.toml at {path}: {e}")
+        _die(f"invalid pyproject.toml at {path}: {e}")
 
 
-def validate_entry_point(pyproject: dict) -> None:
-    entry_points = pyproject.get("project", {}).get("entry-points", {}).get(ENTRY_POINT_GROUP, {})
+def _validate_entry_point(pyproject: dict) -> None:
+    entry_points = pyproject.get("project", {}).get("entry-points", {}).get(_ENTRY_POINT_GROUP, {})
     if len(entry_points) == 0:
-        die(
-            f'no [project.entry-points."{ENTRY_POINT_GROUP}"] declared; a lambda must '
+        _die(
+            f'no [project.entry-points."{_ENTRY_POINT_GROUP}"] declared; a lambda must '
             f"declare exactly one entry point"
         )
     if len(entry_points) > 1:
-        die(
-            f"multiple {ENTRY_POINT_GROUP} entry points declared "
+        _die(
+            f"multiple {_ENTRY_POINT_GROUP} entry points declared "
             f"({', '.join(entry_points)}); exactly one expected"
         )
 
     name, target = next(iter(entry_points.items()))
-    info(f"entry point: {name} = {target}")
+    _info(f"entry point: {name} = {target}")
 
 
-def has_sdk(pyproject: dict) -> bool:
+def _has_sdk(pyproject: dict) -> bool:
     for dep in pyproject.get("project", {}).get("dependencies", []):
         head = dep.split(";")[0].strip()
         for sep in ("===", "==", ">=", "<=", "~=", "!=", ">", "<", "[", " "):
             head = head.split(sep)[0]
-        if head.strip().lower().replace("_", "-") == SDK_DIST:
+        if head.strip().lower().replace("_", "-") == _SDK_DIST:
             return True
 
     return False
 
 
-def fix_sdk(package_dir: Path) -> None:
-    info(f"--fix: adding {SDK_DIST} via `uv add`")
-    run(["uv", "add", SDK_DIST], cwd=package_dir)
+def _fix_sdk(package_dir: Path) -> None:
+    _info(f"--fix: adding {_SDK_DIST} via `uv add`")
+    _run(["uv", "add", _SDK_DIST], cwd=package_dir)
 
 
-def require_root() -> None:
+def _require_root() -> None:
     if os.geteuid() != 0:
-        die(
+        _die(
             "build-lambda must run as root so it can install system packages and set venv "
             "ownership. Add `USER root` before `RUN build-lambda` in the Dockerfile (and "
             "`USER app` after)."
         )
 
 
-def install_system_packages(pyproject: dict) -> None:
+def _install_system_packages(pyproject: dict) -> None:
     pkgs = pyproject.get("tool", {}).get("onedata", {}).get("lambda", {}).get("system-packages", [])
     if not pkgs:
         return
 
-    info(f"installing system packages: {' '.join(pkgs)}")
-    run(["apt-get", "update"])
-    run(["apt-get", "install", "-y", "--no-install-recommends", *pkgs])
-    run(["sh", "-c", "rm -rf /var/lib/apt/lists/*"])
+    _info(f"installing system packages: {' '.join(pkgs)}")
+    _run(["apt-get", "update"])
+    _run(["apt-get", "install", "-y", "--no-install-recommends", *pkgs])
+    _run(["sh", "-c", "rm -rf /var/lib/apt/lists/*"])
 
 
-def uv_sync(root: Path, package: str | None) -> None:
+def _uv_sync(root: Path, package: str | None) -> None:
     # The three flags that define what lands in the runtime image:
-    #   --frozen       install exactly what uv.lock pins, without re-resolving or rewriting
-    #                  it -- the image then matches what was locked, tested and reviewed
-    #                  (and the bind-mounted context is read-only anyway).
+    #   --locked       install exactly what uv.lock pins, and stop when the lock is behind
+    #                  pyproject.toml instead of installing the old set -- the image then
+    #                  matches what was locked, tested and reviewed. The lock is never
+    #                  rewritten here (the bind-mounted context is read-only anyway).
     #   --no-dev       omit the `dev` dependency group; pytest/ruff/mypy belong in the
     #                  developer's workspace venv, not in a production lambda image.
     #   --no-editable  install local packages as built wheels copied into site-packages.
@@ -230,7 +218,7 @@ def uv_sync(root: Path, package: str | None) -> None:
     #                  default, which only writes a .pth pointing back at the source --
     #                  here that source is /build, a bind mount that ceases to exist when
     #                  the RUN ends, so the lambda would be unimportable in the image.
-    cmd = ["uv", "sync", "--frozen", "--no-dev", "--no-editable"]
+    cmd = ["uv", "sync", "--locked", "--no-dev", "--no-editable"]
 
     # Restrict the sync to this member's dependency subtree, so a lambda image carries only
     # its own dependencies rather than every sibling's in the workspace.
@@ -242,51 +230,75 @@ def uv_sync(root: Path, package: str | None) -> None:
     # revalidates a path source against its pyproject.toml alone, so editing only source
     # files would silently reuse the stale cached wheel and ship the previous code. Refresh
     # them explicitly; the (much larger) cache of fetched third-party wheels is untouched.
-    local = local_package_names(root)
+    local = _local_package_names(root)
     if local:
-        info(f"refreshing {len(local)} local package(s) built from the source tree")
+        _info(f"refreshing {len(local)} local package(s) built from the source tree")
         for name in local:
             cmd += ["--refresh-package", name]
 
     # Make the (root-created) cache mount writable by app, then drop privileges so the
     # venv at UV_PROJECT_ENVIRONMENT is owned by app.
-    UV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    run(["chown", f"{APP_USER}:{APP_USER}", str(UV_CACHE_DIR)])
+    _UV_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _run(["chown", f"{_APP_USER}:{_APP_USER}", str(_UV_CACHE_DIR)])
 
-    cmd = ["gosu", APP_USER, "env", f"HOME={APP_HOME}", *cmd]
-    info(f"running: {' '.join(cmd)} (cwd={root})")
-    run(cmd, cwd=root)
+    cmd = ["gosu", _APP_USER, "env", f"HOME={_APP_HOME}", *cmd]
+    _info(f"running: {' '.join(cmd)} (cwd={root})")
+    _run(cmd, cwd=root)
 
 
-def local_package_names(root: Path) -> list[str]:
+def _verify_handler_loads() -> None:
+    """Load the handler as the image will on its first request: with the bootstrap's own
+    loader, under the interpreter of the venv just populated.
+
+    `_validate_entry_point` sees only what pyproject.toml declares. The entry point exists
+    in the image once uv has installed the project, and uv skips a project that has no
+    [build-system] table (or sets `tool.uv.package = false`) without a warning; a target
+    that doesn't import shows only when it is loaded. Either way the image would build,
+    and then answer every request with an exception.
+    """
+    cmd = ["gosu", _APP_USER, "env", f"HOME={_APP_HOME}", str(_VENV_DIR / "bin" / "python")]
+    cmd += ["-c", _LOAD_HANDLER]
+    _info("verifying that the bootstrap can load the handler")
+    try:
+        subprocess.run(cmd, cwd=_APP_HOME, check=True)
+    except subprocess.CalledProcessError:
+        _die(
+            "the image would not be able to load its handler (see the error above). If "
+            "no entry point is registered, uv did not install the lambda package: it "
+            "needs a [build-system] table in pyproject.toml, and no "
+            "`tool.uv.package = false`."
+        )
+
+
+def _local_package_names(root: Path) -> list[str]:
     """Packages built from the source tree rather than fetched: the workspace members
     (plus the root itself in a single-lambda repo)."""
-    names = {name for name, _ in iter_workspace_members(root)}
+    names = {name for name, _ in _iter_workspace_members(root)}
 
-    root_name = load_pyproject(root / "pyproject.toml").get("project", {}).get("name")
+    root_name = _load_pyproject(root / "pyproject.toml").get("project", {}).get("name")
     if root_name:
         names.add(root_name)
 
     return sorted(names)
 
 
-def run(cmd: list, cwd: Path | None = None) -> None:
+def _run(cmd: list, cwd: Path | None = None) -> None:
     try:
         subprocess.run(cmd, cwd=cwd, check=True)
     except subprocess.CalledProcessError as e:
-        die(
+        _die(
             f"command failed (exit {e.returncode}): {' '.join(map(str, cmd))}",
             code=e.returncode,
         )
     except FileNotFoundError:
-        die(f"command not found: {cmd[0]}")
+        _die(f"command not found: {cmd[0]}")
 
 
-def info(msg: str) -> None:
+def _info(msg: str) -> None:
     print(f"build-lambda: {msg}", file=sys.stderr)
 
 
-def die(msg: str, code: int = 1) -> NoReturn:
+def _die(msg: str, code: int = 1) -> NoReturn:
     print(f"build-lambda: error: {msg}", file=sys.stderr)
     sys.exit(code)
 
