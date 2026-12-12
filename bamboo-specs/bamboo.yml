@@ -1,0 +1,86 @@
+---
+version: 2
+plan:
+  key: AUT-LB
+plan-permissions:
+  - groups:
+      - plggveildev
+    permissions:
+      - view
+      - edit
+      - build
+      - clone
+      - view-configuration
+  - users:
+      - plgwallko
+    permissions:
+      - view
+      - edit
+      - build
+      - clone
+      - admin
+      - view-configuration
+---
+version: 2
+plan:
+  project-key: AUT
+  key: LB
+  name: lambda-base
+repositories:
+  - lambda-base:
+      scope: global
+branches:
+  create: for-new-branch
+  delete:
+    after-deleted-days: 7
+    after-inactive-days: 30
+  link-to-jira: true
+
+stages:
+  - Checks:
+      manual: false
+      final: false
+      jobs:
+        - Lint
+        - Image
+
+Lint:
+  key: LINT
+  other:
+    clean-working-dir: true
+  tasks:
+    - checkout: &checkout
+        force-clean-build: false
+        description: Checkout Default Repository
+    - script:
+        interpreter: BINSH_OR_CMDEXE
+        scripts:
+          # -k runs every check, so the first failure doesn't hide the others.
+          - make -k lint
+        description: Format check, static analysis, type check
+  # The agents of automation-examples' plan, where uv is known to work. Docker
+  # is used only by Image.
+  requirements: &requirements
+    - system.docker.executable
+    - onedata
+
+Image:
+  key: IMAGE
+  other:
+    clean-working-dir: true
+  tasks:
+    - checkout: *checkout
+    - script:
+        interpreter: BINSH_OR_CMDEXE
+        scripts:
+          # The image gets a tag of this build alone. The agent's copy of the
+          # published tag stays as pulled, and other builds keep their images.
+          - make build-slim-dev SLIM_IMG_DEV=lambda-base-slim:${bamboo_buildResultKey}
+        description: Build the slim image without pushing it
+  final-tasks:
+    - script:
+        interpreter: BINSH_OR_CMDEXE
+        scripts:
+          - docker rmi lambda-base-slim:${bamboo_buildResultKey}
+        description: Remove the image
+  requirements: *requirements
