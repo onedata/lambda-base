@@ -18,19 +18,19 @@ from collections.abc import Callable
 from typing import Final
 
 
-ENTRY_POINT_GROUP: Final[str] = "onedata.lambda"
+_ENTRY_POINT_GROUP: Final[str] = "onedata.lambda"
 
 # Where the process's output goes. The SDK's runtime redirects to the same file for the
 # time it runs the handler, so one file holds everything a request printed.
-LAMBDA_OUTPUT_LOG: Final[str] = "/tmp/lambda.out"
+_LAMBDA_OUTPUT_LOG: Final[str] = "/tmp/lambda.out"
 
 # The SDK's switch for a local run: the output stays on the console. The one name of the
 # SDK's environment contract that the bootstrap shares, so that a smoke test of the image
 # shows the runtime's diagnostics.
-ENV_DEV_MODE: Final[str] = "ONEDATA_LAMBDA_DEV"
+_ENV_DEV_MODE: Final[str] = "ONEDATA_LAMBDA_DEV"
 
 
-class LambdaBootstrapError(Exception):
+class _LambdaBootstrapError(Exception):
     """A known, expected bootstrap misconfiguration."""
 
 
@@ -55,7 +55,7 @@ def main() -> None:
         # `allow_nan=False`: `NaN` and `Infinity` aren't JSON, and Oneprovider would reject
         # the whole response as malformed; the catch-all below names the cause instead.
         response = json.dumps(run(handler, raw), allow_nan=False)
-    except LambdaBootstrapError as error:
+    except _LambdaBootstrapError as error:
         # Known misconfiguration: a one-line message is enough; a traceback is noise.
         response = json.dumps({"exception": str(error)})
     except KeyboardInterrupt:
@@ -72,7 +72,7 @@ def main() -> None:
 
 def _take_over_output() -> Callable[[str], object]:
     """
-    Send fd 1/2 to LAMBDA_OUTPUT_LOG for the rest of the process, and return the function
+    Send fd 1/2 to `_LAMBDA_OUTPUT_LOG` for the rest of the process, and return the function
     that writes the response to the stdout the process started with.
 
     Whatever the lambda prints must stay out of the response: a warning a library emits
@@ -82,11 +82,11 @@ def _take_over_output() -> Callable[[str], object]:
     at the file-descriptor level, so that C extensions and subprocesses are covered too,
     and never undone: the process ends once it has answered.
     """
-    if os.environ.get(ENV_DEV_MODE) == "1":
+    if os.environ.get(_ENV_DEV_MODE) == "1":
         return sys.stdout.write
 
     # Opened first: when it can't be, nothing has been redirected (see `main`).
-    sink = open(LAMBDA_OUTPUT_LOG, "a")  # noqa: SIM115 -- open until the process ends
+    sink = open(_LAMBDA_OUTPUT_LOG, "a")  # noqa: SIM115 -- open until the process ends
     response_fd = os.dup(sys.stdout.fileno())
     os.dup2(sink.fileno(), sys.stdout.fileno())
     os.dup2(sink.fileno(), sys.stderr.fileno())
@@ -104,16 +104,16 @@ def _take_over_output() -> Callable[[str], object]:
 
 
 def load_handler() -> Callable[..., object]:
-    entry_points = list(importlib_metadata.entry_points(group=ENTRY_POINT_GROUP))
+    entry_points = list(importlib_metadata.entry_points(group=_ENTRY_POINT_GROUP))
 
     if not entry_points:
-        raise LambdaBootstrapError(
-            f"No entry point registered in group '{ENTRY_POINT_GROUP}'. Did you "
-            f'forget [project.entry-points."{ENTRY_POINT_GROUP}"] in pyproject.toml?'
+        raise _LambdaBootstrapError(
+            f"No entry point registered in group '{_ENTRY_POINT_GROUP}'. Did you "
+            f'forget [project.entry-points."{_ENTRY_POINT_GROUP}"] in pyproject.toml?'
         )
     if len(entry_points) > 1:
         names = ", ".join(ep.name for ep in entry_points)
-        raise LambdaBootstrapError(
+        raise _LambdaBootstrapError(
             f"Multiple lambda entry points found ({names}); exactly one expected."
         )
 
